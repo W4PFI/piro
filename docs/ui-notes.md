@@ -6176,3 +6176,29 @@ right away** -- the point-and-click way to answer a CQ or fire off a reply.
   row selection is **flushed first** (flushPendingRowSelection), so Send uses
   the row the operator picked, not the previous composer contents.
 - Client only: app.js. Service-worker cache v156.
+
+### Interactive frequency tuning bar (v167)
+
+The frequency readout is now a tuning dial, keeping the same
+`[-10] [-1] [frequency] [+1] [+10]` kHz row and its height. Drag the frequency
+box left/right to tune -- a slow drag steps 100 Hz per 10 px, a fast swipe
+(>= 150 px/s) steps 1 kHz -- and a vernier ruler (minor ticks every 100 Hz,
+major every 1 kHz) slides beneath a fixed green centre needle as it changes. On
+the desktop the mouse wheel tunes too: over a single digit it steps that digit's
+place value (each digit is its own span carrying its Hz value), elsewhere
++/-100 Hz (or +/-1 kHz with Shift). A tap (< 5 px of movement) still opens the
+type-a-frequency field. The +/-kHz buttons keep their single tap and now
+auto-repeat when held (after 400 ms, every 120 ms, accelerating to 50 ms after
+1.5 s).
+
+Frequency is computed as integer Hz; the display and ruler update optimistically
+at 60 fps, outbound setFrequency is throttled to one send per 60 ms with a
+guaranteed trailing send when the gesture ends, and incoming `frequency` echoes
+are ignored while scrubbing (and for 150 ms after) so CI-V polling can't jitter
+the readout backward mid-gesture. Every tuning path respects the existing
+transmit / LAN-control / radio-not-answering lockouts.
+
+New `src/client/freq-dial.js` (pure helpers: drag step velocity, px->Hz
+accumulation, per-digit place values, the vernier offset, and the send
+throttle), wired in `app.js`; markup in `index.html`, styles in `styles.css`.
+Tests in `test/freq-dial.test.mjs`. Service-worker cache v167.
