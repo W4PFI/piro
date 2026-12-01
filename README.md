@@ -14,7 +14,7 @@ Hamlib, no separate audio server and no extra apps.
 Written by VK3TR. Licensed AGPL-3.0-only (see
 [Licence](#licence)).
 
-**Current build: v166.** This is the version the app shows next to its title.
+**Current build: v167.** This is the version the app shows next to its title.
 It is the `CACHE_NAME` number in `src/client/sw.js`, which goes up with every
 change to the web app.
 
@@ -572,9 +572,13 @@ From the top:
 
 - **Connected (2)**, at the top right: whether this browser is connected
   to PiRO, and how many browsers are connected now, yours included.
-- **Frequency.** Tap it to type a new one, in MHz. The **−10**, **−1**,
-  **+1** and **+10** kHz buttons step it. It is shown in groups, like
-  14.195.000.
+- **Frequency.** Tap it to type a new one, in MHz, or **drag the box left
+  and right to tune** — a slow drag steps in 100 Hz, a fast swipe in 1 kHz.
+  On a desktop you can **scroll the wheel** over it: over a single digit it
+  steps that digit's place, elsewhere 100 Hz a notch (1 kHz with Shift). A
+  row of ticks slides under the green centre mark as it changes. The
+  **−10**, **−1**, **+1** and **+10** kHz buttons step it too, and
+  **hold one down** to repeat. It is shown in groups, like 14.195.000.
 - **Band**: 160 m to 6 m. In the digital and picture modes a band button
   goes to that mode's usual frequency on the band (see each mode below).
   **Current conditions**, beside "Band", opens the band conditions table

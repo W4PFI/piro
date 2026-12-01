@@ -53,8 +53,10 @@
             <span class="freq__step-value">&minus;1</span><span class="freq__step-unit">KHz</span>
           </button>
           <div class="freq__display-wrap">
-            <button class="freq__display" id="freq-display" type="button" aria-label="Edit frequency">
-              &mdash;
+            <button class="freq__display" id="freq-display" type="button" aria-label="Frequency — tap to type, drag or scroll to tune">
+              <span class="freq__digits" id="freq-digits">&mdash;</span>
+              <span class="freq__vernier" aria-hidden="true"><span class="freq__vernier-strip" id="freq-vernier-strip"><span class="freq__ticks freq__ticks--minor"></span><span class="freq__ticks freq__ticks--major"></span></span></span>
+              <span class="freq__needle" aria-hidden="true"></span>
             </button>
             <input
               class="freq__input"
