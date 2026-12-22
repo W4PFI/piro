@@ -115,3 +115,34 @@ an address is ignored for a minute.
 **Tested** with wfview (November 2026), and with PiRO's own IC-7300MK2
 client (`src/icom-lan/`) against a stand-in radio. Not yet tried with
 RS-BA1 or other programs. Not tested on air.
+
+### Emulating a networked radio
+
+Some programs pick the radio by its CI-V address, not its name, and offer
+LAN audio only for a radio that is itself networked. SDR-Control
+(macOS/iOS) is one such program, as is other software written for the
+IC-7300MK2: told PiRO's address is a plain IC-7300 (`0x94`), it expects the
+radio on USB and takes no audio over the LAN.
+
+`ICOM_SERVER_EMULATE` makes the server advertise a networked model's address
+instead, so the program uses PiRO's LAN audio. Give a model name or a CI-V
+address, and restart PiRO:
+
+```ini
+ICOM_SERVER_EMULATE=IC-7300MK2
+# or a raw CI-V address:
+#ICOM_SERVER_EMULATE=0xB6
+```
+
+The program's commands still reach the real radio and its replies come back,
+with the advertised address swapped in and out so the program sees the model
+it asked for. A networked model polls its meters far faster than the radio's
+CI-V bus can answer, so with emulation on the server paces the meter reads —
+one at a time — for a steady S-meter, SWR and ALC. The "LAN input gain" such
+a program sets is mapped to the IC-7300's own "MOD input level from USB", so
+it sets the transmit drive.
+
+**Tested** with SDR-Control against an IC-7300 (December 2026): frequency,
+mode, PTT, Tune, the scope, transmit and receive audio, a completed FT8
+contact, and the input-gain control changing the ALC. Other programs that
+work this way haven't been tried.

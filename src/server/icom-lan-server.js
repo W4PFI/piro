@@ -49,6 +49,8 @@ const TIMEOUT_MS = 15000;
 const MAX_ASSOCIATIONS = 12;
 const HISTORY = 500; // sent packets kept for retransmit requests
 const AUDIO_CHUNK = 1364; // bytes of audio per packet, as wfview sends
+const BUS_REPLY_TIMEOUT_MS = 120; // emulation: send the next paced bus transaction if no reply comes back in time
+const UNKEY_RESEND_MS = 250;      // emulation: re-send an un-key once after this long, in case the first collided
 const LOGIN_FAILURES = 5; // then that address is ignored for LOCKOUT_MS
 const LOCKOUT_MS = 60000;
 const CIV_QUEUE = 64; // frames held while PiRO is pausing
@@ -67,6 +69,59 @@ function cleanName(buf) {
   return cstring(buf).toString('latin1').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 16);
 }
 
+// Rewrite the CI-V address byte in each FE FE .. FD frame of `buf`: replace a
+// byte equal to `from` with `to` at the destination ('to') or sender ('from')
+// position. The 0x19 00 "read id" reply carries the model's default address
+// (not the configured bus address), so on a reply (which === 'from') its model
+// field is rewritten to the advertised model regardless of the bus address. Returns a copy; `buf` is unchanged. Used so a
+// emulated radio address (advertisedAddr) reaches the real radio and back.
+function remapCivAddr(buf, which, from, to) {
+  const out = Buffer.from(buf);
+  let i = 0;
+  while (i + 4 < out.length) {
+    if (out[i] === 0xfe && out[i + 1] === 0xfe) {
+      const idx = which === 'to' ? i + 2 : i + 3;
+      if (out[idx] === from) out[idx] = to;
+      let j = i + 4;
+      while (j < out.length && out[j] !== 0xfd) j++;
+      if (which === 'from' && out[i + 4] === 0x19 && out[i + 5] === 0x00 && i + 6 < j) out[i + 6] = to;
+      i = j + 1;
+    } else i++;
+  }
+  return out;
+}
+
+// Emulation: the networked MK2 advertises its digital-audio TX drive as the
+// "LAN MOD level" parameter (CI-V 1A 05 00 83); the real IC-7300 has no 0x83
+// and takes its digital drive from "MOD input level from USB" (1A 05 00 65).
+// The value is the same 0-255 BCD field, only the parameter number differs,
+// so a client's "LAN input gain" slider can drive the real USB MOD level
+// (and read back in sync) if we rewrite that one parameter byte each way.
+const LAN_MOD_PARAM = 0x83;
+const USB_MOD_PARAM = 0x65;
+const IC7300_ADDR = 0x94;    // backend whose digital TX drive is "MOD input level from USB" (00 65)
+const IC7300MK2_ADDR = 0xb6; // emulated model whose "LAN MOD level" (00 83) maps onto it
+
+// Rewrite the low parameter byte of any `1A 05 00 <fromParam>` frame in `buf`
+// to `toParam`, walking frames the same way remapCivAddr does. Returns a copy;
+// `buf` is unchanged. Only meaningful when emulating.
+function remapCivParam(buf, fromParam, toParam) {
+  const out = Buffer.from(buf);
+  let i = 0;
+  while (i + 4 < out.length) {
+    if (out[i] === 0xfe && out[i + 1] === 0xfe) {
+      let j = i + 4;
+      while (j < out.length && out[j] !== 0xfd) j++;
+      if (out[i + 4] === 0x1a && out[i + 5] === 0x05 && i + 7 < j &&
+          out[i + 6] === 0x00 && out[i + 7] === fromParam) {
+        out[i + 7] = toParam;
+      }
+      i = j + 1;
+    } else i++;
+  }
+  return out;
+}
+
 class IcomLanServer extends EventEmitter {
   /**
    * @param {object} opts
@@ -82,13 +137,19 @@ class IcomLanServer extends EventEmitter {
    * @param {number} [opts.txLimitMs=600000]
    * @param {number} [opts.timeoutMs=15000]
    */
-  constructor({ civ, controlServer, audioBridge = null, port = DEFAULT_PORT, host = '0.0.0.0', username, password, radioName = 'IC-7300', radioAddr, txLimitMs = TX_LIMIT_MS, timeoutMs = TIMEOUT_MS }) {
+  constructor({ civ, controlServer, audioBridge = null, port = DEFAULT_PORT, host = '0.0.0.0', username, password, radioName = 'IC-7300', radioAddr, emulateAddr, txLimitMs = TX_LIMIT_MS, timeoutMs = TIMEOUT_MS }) {
     super();
     if (!civ || !controlServer) throw new Error('IcomLanServer requires opts.civ and opts.controlServer');
     passcode(username); // 1-16 printable ASCII characters, or throws
     passcode(password);
     Object.assign(this, { civ, controlServer, audioBridge, port, host, radioName, txLimitMs, timeoutMs });
     this._radioAddr = radioAddr;
+    // Optional CI-V address advertised instead of the radio's own, so a client
+    // that detects the model from the address (e.g. SDR-Control picks network
+    // vs USB audio by model) can be told this is a networked radio such as the
+    // IC-7300MK2 (0xB6). CI-V is translated both ways so the real radio still
+    // answers at its own address.
+    this._emulateAddr = (typeof emulateAddr === 'number' && emulateAddr >= 0 && emulateAddr <= 0xff) ? emulateAddr : undefined;
     this._user = cstring(passcode(username));
     this._pass = cstring(passcode(password));
     this._passPlain = Buffer.from(password, 'latin1');
@@ -108,6 +169,19 @@ class IcomLanServer extends EventEmitter {
 
   get radioAddr() {
     return this._radioAddr ?? this.civ.radioAddr ?? 0x94;
+  }
+
+  // The CI-V address clients are told. When emulating this differs from the
+  // real radio address, and CI-V is remapped in _fromClient/_toClient.
+  get advertisedAddr() {
+    return this._emulateAddr ?? this.radioAddr;
+  }
+
+  // The LAN-MOD (00 83) <-> USB-MOD (00 65) swap is IC-7300-specific: apply it
+  // only when a real IC-7300 backend emulates an IC-7300MK2. An MK2 backend has
+  // a native 00 83, so its MOD commands must pass through untouched.
+  get _translateModLevel() {
+    return this._emulateAddr === IC7300MK2_ADDR && this.radioAddr === IC7300_ADDR;
   }
 
   /** Binds the three ports. Resolves with {control, civ, audio}. */
@@ -213,7 +287,7 @@ class IcomLanServer extends EventEmitter {
     r.write(this.radioName.slice(0, 31), 0x10, 'latin1');
     r.write('ICOM_VAUDIO', 0x30, 'latin1');
     r.writeUInt16LE(0x073f, 0x50); // wired network
-    r[0x52] = this.radioAddr;
+    r[0x52] = this.advertisedAddr;
     r.writeUInt16LE(0x8b01, 0x53); // every receive rate
     r.writeUInt16LE(this.audioBridge ? 0x8b01 : 0, 0x55); // every transmit rate, if there is audio
     r[0x57] = 0x01;
@@ -448,6 +522,9 @@ class IcomLanServer extends EventEmitter {
     }
     a.active = true;
     a.tx = { keyed: false, since: 0, cwUntil: 0 };
+    a.bus = null; // a clean bus per session; nothing survives a stream close/reopen
+    a.busSeq = 0;
+    if (a.unkeyResend) { clearTimeout(a.unkeyResend); a.unkeyResend = null; }
     this.civ.on('passthrough-frame', this._onFrame);
     const ab = this.audioBridge;
     if (ab) {
@@ -502,7 +579,8 @@ class IcomLanServer extends EventEmitter {
 
   /** CI-V from the client: watched for transmitting, then to the radio. */
   _fromClient(control, bytes) {
-    for (const f of new FrameParser().push(bytes)) {
+    const frames = [...new FrameParser().push(bytes)];
+    for (const f of frames) {
       if (f.cmd === 0x1c && f.subCmd === 0x00 && f.data.length >= 1) this._keyed(control, f.data[0] === 1);
       else if (f.cmd === 0x17) {
         if (f.payload[0] === 0xff) control.tx.cwUntil = 0;
@@ -510,11 +588,145 @@ class IcomLanServer extends EventEmitter {
         this._updateTx(control);
       }
     }
+    // Emulating a networked radio: SDR-Control (and similar) hammer the real
+    // radio's half-duplex CI-V bus with status reads (meters 15 xx and PTT
+    // reads 1c 00) ~14x a second, interleaved with the scope stream. If PiRO
+    // forwarded each client frame the instant it arrived, an outgoing frame
+    // -- an un-key worst of all -- could land on the wire while a reply was
+    // still coming back the other way; they collide and the radio never sees
+    // it, which is how an un-key gets lost and the rig stays keyed. So when
+    // emulating, serialize everything to the radio: at most one transaction on
+    // the bus at a time, repeated reads coalesced to the latest, keying frames
+    // given priority. Non-emulation pass-through is unchanged.
+    //
+    // A LAN-MOD-level READ (1A 05 00 83, no value) is translated to the
+    // USB-MOD param on the way out; note it so its reply -- which comes back
+    // as the USB-MOD param -- is mapped back, while a client's own native
+    // USB-MOD read is left alone (see _toClient).
+    if (this._translateModLevel) {
+      for (const f of frames) {
+        if (f.cmd === 0x1a && f.subCmd === 0x05 && f.data.length === 2 &&
+            f.data[0] === 0x00 && f.data[1] === LAN_MOD_PARAM) {
+          control.modReads = (control.modReads || 0) + 1;
+        }
+      }
+    }
+    if (this._emulateAddr != null) {
+      this._paceToRadio(control, frames);
+      return;
+    }
+    this._writeToRadio(bytes);
+  }
+
+  /**
+   * Serialize one client packet onto the radio's half-duplex bus (emulation
+   * only): coalesce a flood of repeated reads to the latest under one key,
+   * give keying frames priority, and keep at most one transaction outstanding.
+   * See _fromClient's note for why this matters.
+   */
+  _paceToRadio(control, frames) {
+    // Enqueue each parsed frame as its own bus transaction. A client packet
+    // can carry several frames; handling them one at a time keeps the
+    // one-outstanding discipline and makes sure a key-down buried in a
+    // multi-frame packet still gets priority and cancels a pending un-key
+    // re-send, rather than slipping through unprioritised.
+    for (const f of frames) {
+      let key;
+      let priority = false;
+      if (f.cmd === 0x15) key = 'm' + f.subCmd;                                      // meter read: coalesce per meter
+      else if (f.cmd === 0x1c && f.subCmd === 0x00 && f.data.length === 0) key = 'pttread'; // PTT status read: coalesce
+      else if (f.cmd === 0x1c && f.subCmd === 0x00 && f.data.length >= 1) { key = 'pttwrite'; priority = true; } // keying: to the latest state, jump the queue
+      else key = 'u' + (control.busSeq = (control.busSeq || 0) + 1);                  // everything else: FIFO, never coalesced
+      this._queueBus(control, key, f.raw, f.cmd, f.subCmd, priority);
+
+      // The one frame that must never be lost is an un-key: re-send it once a
+      // little later in case the first still collided (a second un-key to an
+      // already-unkeyed radio is harmless). A fresh key-down -- even one
+      // batched into a later packet -- cancels the pending re-send.
+      if (f.cmd === 0x1c && f.subCmd === 0x00 && f.data.length >= 1) {
+        if (control.unkeyResend) { clearTimeout(control.unkeyResend); control.unkeyResend = null; }
+        if (f.data[0] === 0) {
+          const pkt = f.raw;
+          control.unkeyResend = setTimeout(() => {
+            control.unkeyResend = null;
+            if (control.active) this._queueBus(control, 'pttwrite', pkt, 0x1c, 0x00, true);
+          }, UNKEY_RESEND_MS);
+        }
+      }
+    }
+  }
+
+  _writeToRadio(bytes) {
     try {
-      this.civ.writePassthrough(bytes);
+      let out = bytes;
+      if (this._emulateAddr != null) {
+        out = remapCivAddr(out, 'to', this._emulateAddr, this.radioAddr);
+        if (this._translateModLevel) out = remapCivParam(out, LAN_MOD_PARAM, USB_MOD_PARAM);
+      }
+      this.civ.writePassthrough(out);
     } catch (err) {
       console.error(`[icom-lan-server] to the radio: ${err.message}`);
     }
+  }
+
+  // Paced bus access (emulation). At most one transaction on the radio's
+  // half-duplex bus at a time: send, wait for its reply (or a short guard),
+  // then the next. Repeated reads coalesce to the latest value under one key,
+  // so a flood of the same meter doesn't back up; keying jumps the queue.
+  _queueBus(control, key, bytes, cmd, sub, priority) {
+    let m = control.bus;
+    if (!m) m = control.bus = { order: [], pending: new Set(), latest: new Map(), busy: false, outstanding: null, timer: null };
+    m.latest.set(key, { bytes, cmd, sub });
+    if (!m.pending.has(key)) {
+      m.pending.add(key);
+      if (priority) m.order.unshift(key);
+      else m.order.push(key);
+    } else if (priority) {
+      const i = m.order.indexOf(key);
+      if (i > 0) { m.order.splice(i, 1); m.order.unshift(key); }
+    }
+    this._pumpBus(control);
+  }
+
+  _pumpBus(control) {
+    const m = control.bus;
+    if (!m || m.busy || m.order.length === 0 || !control.active) return;
+    const key = m.order.shift();
+    m.pending.delete(key);
+    const item = m.latest.get(key);
+    if (!item) { this._pumpBus(control); return; }
+    m.latest.delete(key); // dispatched: don't retain its packet (unique uN keys would leak)
+    m.busy = true;
+    m.outstanding = { cmd: item.cmd, sub: item.sub };
+    m.timer = setTimeout(() => {
+      m.busy = false;
+      m.outstanding = null;
+      m.timer = null;
+      this._pumpBus(control);
+    }, BUS_REPLY_TIMEOUT_MS);
+    this._writeToRadio(item.bytes);
+  }
+
+  // A reply (or fb/fa ack) from the radio completes the outstanding
+  // transaction and releases the next. The scope stream (27) is the radio
+  // pushing data, not a reply, so it never advances the queue; a command the
+  // radio simply doesn't answer falls through to the short guard timeout.
+  _busReplied(control, raw) {
+    const m = control.bus;
+    if (!m || !m.busy || !m.outstanding) return;
+    const cmd = raw[4];
+    if (cmd === 0x27) return;
+    const o = m.outstanding;
+    let done;
+    if (cmd === 0xfb || cmd === 0xfa) done = true;
+    else if (o.cmd === 0x15) done = cmd === 0x15 && raw[5] === o.sub;
+    else if (o.cmd === 0x1c) done = cmd === 0x1c;
+    else done = cmd === o.cmd;
+    if (!done) return;
+    if (m.timer) { clearTimeout(m.timer); m.timer = null; }
+    m.busy = false;
+    m.outstanding = null;
+    this._pumpBus(control);
   }
 
   /** CI-V from the radio: to the client that has it. */
@@ -523,6 +735,25 @@ class IcomLanServer extends EventEmitter {
     if (!control || !control.active) return;
     // The radio saying whether it is transmitting (an answer to 1C 00).
     if (raw.length === 8 && raw[4] === 0x1c && raw[5] === 0x00 && (raw[6] === 0 || raw[6] === 1)) this._keyed(control, raw[6] === 1, true);
+    // Emulation: a reply from the radio releases the paced bus for the next
+    // transaction. Now that every client frame is serialized through the
+    // queue, an fb/fa ack is the answer to our own outstanding command, so it
+    // advances the queue too (it no longer arrives unsolicited).
+    if (this._emulateAddr != null) this._busReplied(control, raw);
+    // When emulating, rewrite the sender fake<-real so the client sees replies
+    // from the address it addressed.
+    let sent = raw;
+    if (this._emulateAddr != null) {
+      sent = remapCivAddr(sent, 'from', this.radioAddr, this._emulateAddr);
+      // Map a USB-MOD-level reply back to LAN MOD level only when it answers a
+      // LAN-MOD read we translated; a client's own native USB-MOD read passes
+      // through with its parameter identity intact.
+      if (this._translateModLevel && control.modReads > 0 && raw[4] === 0x1a && raw[5] === 0x05 &&
+          raw[6] === 0x00 && raw[7] === USB_MOD_PARAM) {
+        sent = remapCivParam(sent, USB_MOD_PARAM, LAN_MOD_PARAM);
+        control.modReads--;
+      }
+    }
     const c = control.civ;
     if (!c) return;
     const p = this._header(c, SIZE.CIV + raw.length);
@@ -530,7 +761,7 @@ class IcomLanServer extends EventEmitter {
     p.writeUInt16LE(raw.length, 0x11);
     c.civSeq = ((c.civSeq || 0) + 1) & 0xffff;
     p.writeUInt16BE(c.civSeq, 0x13);
-    raw.copy(p, SIZE.CIV);
+    sent.copy(p, SIZE.CIV);
     this._tracked(c, p);
   }
 
@@ -619,6 +850,13 @@ class IcomLanServer extends EventEmitter {
     const name = `${a.clientName} (${a.address})`;
     if (!a.active) return;
     a.active = false;
+    // Drop the whole paced bus, not just its timer: the 0x04 "close streams
+    // but stay logged in" path reuses this association, and a transaction left
+    // queued (a key-down behind an outstanding read, say) would otherwise be
+    // pumped on reconnect and key the radio unexpectedly, even though we just
+    // unkeyed it.
+    if (a.bus) { if (a.bus.timer) clearTimeout(a.bus.timer); a.bus = null; }
+    if (a.unkeyResend) { clearTimeout(a.unkeyResend); a.unkeyResend = null; }
     this.civ.off('passthrough-frame', this._onFrame);
     this.audioBridge?.capture?.off('data', this._onCapture);
     const pb = this.audioBridge?.playback;

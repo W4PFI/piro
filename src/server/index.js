@@ -95,6 +95,21 @@ const ICOM_SERVER_PORT = (() => {
   return null;
 })();
 const ICOM_SERVER_HOST = (process.env.ICOM_SERVER_HOST || '0.0.0.0').trim();
+// Optional: advertise a different CI-V address to the Icom LAN server's
+// clients, so one that detects the radio model from the address (e.g.
+// SDR-Control, which only uses network audio for a networked model) can be
+// told this is, say, an IC-7300MK2 (0xB6). Accepts a known model name or hex
+// (0xB6 / B6); CI-V is translated both ways to the real radio.
+const ICOM_SERVER_EMULATE = (() => {
+  const raw = (process.env.ICOM_SERVER_EMULATE || '').trim();
+  if (!raw) return undefined;
+  const byName = KNOWN_RADIO_ADDR[raw.toUpperCase()];
+  if (byName != null) return byName;
+  const m = raw.match(/^(?:0x)?([0-9a-fA-F]{1,2})$/);
+  if (m) return parseInt(m[1], 16);
+  console.warn(`ICOM_SERVER_EMULATE="${raw}" is not a CI-V address (hex like 0xB6) or known model; not emulating.`);
+  return undefined;
+})();
 // Optional: exit (systemd restarts PiRO, reopening the serial port) once the
 // radio hasn't answered CI-V for this many minutes. Off unless set: it
 // can't fix a radio whose CI-V hung, and a radio switched off would mean a
@@ -1019,11 +1034,13 @@ async function main() {
         username: process.env.ICOM_SERVER_USERNAME,
         password: process.env.ICOM_SERVER_PASSWORD,
         radioName: (process.env.ICOM_SERVER_RADIO_NAME || '').trim() || (lan ? 'IC-7300MK2' : RADIO_MODEL || 'IC-7300'),
+        emulateAddr: ICOM_SERVER_EMULATE,
       });
       const ports = await icomLanServer.start();
       console.log(
         `Icom LAN server on ${ICOM_SERVER_HOST}: control ${ports.control}, CI-V ${ports.civ}, audio ${ports.audio}` +
           (audioBridge ? '.' : ' (no audio: AUDIO_RX_DEVICE is not set).') +
+          (ICOM_SERVER_EMULATE != null ? ` Advertising CI-V 0x${ICOM_SERVER_EMULATE.toString(16)} (emulated; real radio 0x${icomLanServer.radioAddr.toString(16)}).` : '') +
           ' While a client has the radio, PiRO is paused.'
       );
     } catch (err) {
